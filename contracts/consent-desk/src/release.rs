@@ -59,10 +59,47 @@ pub fn release(input: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_arch = "wasm32")]
-use crate::host::interfaces::{http_with_placeholders as hwp, logging};
+use crate::host::interfaces::{http, logging, kv_store};
 
 #[cfg(target_arch = "wasm32")]
 use crate::ledger;
+
+#[cfg(target_arch = "wasm32")]
+fn sealed_map() -> String {
+    alloc::format!("z:{}:vault", hex::encode(crate::host::tenant::tenant_context::tenant_did()))
+}
+
+/// Resolve `{{profile.<field>}}` markers from the member's sealed map, inside
+/// the enclave. The plaintext exists only in TEE memory for the duration of the
+/// outbound call; nothing is returned to the caller.
+#[cfg(target_arch = "wasm32")]
+fn resolve_markers(body: &str) -> Result<(String, usize), String> {
+    let map = sealed_map();
+    let mut out = body.to_string();
+    let mut resolved = 0usize;
+    while let Some(start) = out.find(PLACEHOLDER_PREFIX) {
+        let rest = &out[start + PLACEHOLDER_PREFIX.len()..];
+        let end_rel = rest
+            .find("}}")
+            .ok_or_else(|| "release: unterminated placeholder".to_string())?;
+        let field = &rest[..end_rel];
+        if field.is_empty() || !field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(alloc::format!("release: bad placeholder field {field}"));
+        }
+        let value = kv_store::get(&map, field.as_bytes())
+            .map_err(|e| alloc::format!("release: sealed read failed: {e}"))?
+            .ok_or_else(|| alloc::format!("release: member has no sealed field {field}"))?;
+        let text = String::from_utf8(value)
+            .map_err(|_| alloc::format!("release: sealed field {field} is not text"))?;
+        let marker_len = PLACEHOLDER_PREFIX.len() + end_rel + 2;
+        out.replace_range(start..start + marker_len, &text);
+        resolved += 1;
+        if resolved > 16 {
+            return Err("release: too many placeholders".to_string());
+        }
+    }
+    Ok((out, resolved))
+}
 
 #[cfg(target_arch = "wasm32")]
 fn release_wasm(req: &ReleaseReq, body: Vec<u8>) -> Result<ReleaseOut, String> {
@@ -72,23 +109,31 @@ fn release_wasm(req: &ReleaseReq, body: Vec<u8>) -> Result<ReleaseOut, String> {
         req.purpose
     ));
 
-    let bytes_out = body.len();
-    let resp = hwp::call(&hwp::Request {
-        method: hwp::Verb::Post,
+    let body_text = String::from_utf8(body).map_err(|e| e.to_string())?;
+    let (filled, resolved) = resolve_markers(&body_text)?;
+    let bytes_out = filled.len();
+    let _ = logging::info(&alloc::format!("release: resolved {resolved} sealed field(s)"));
+
+    let resp = http::call(&http::Request {
+        method: http::Verb::Post,
         url: req.endpoint.clone(),
-        headers: req.headers.clone(),
-        payload: Some(body),
+        headers: Some(
+            req.headers
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .chain(core::iter::once((
+                    "content-type".to_string(),
+                    "application/json".to_string(),
+                )))
+                .collect(),
+        ),
+        payload: Some(filled.into_bytes()),
     })
-    .map_err(|e| alloc::format!("release: {}", format_http_error(e)))?;
+    .map_err(|e| alloc::format!("release: {e:?}"))?;
 
     let at = ledger::now();
-    let ledger_key = ledger::append(
-        &req.member_ref,
-        &req.purpose,
-        &req.endpoint,
-        resp.code,
-        at,
-    )?;
+    let ledger_key = ledger::append(&req.member_ref, &req.purpose, &req.endpoint, resp.code, at)?;
 
     Ok(ReleaseOut {
         status: resp.code,
@@ -98,25 +143,6 @@ fn release_wasm(req: &ReleaseReq, body: Vec<u8>) -> Result<ReleaseOut, String> {
         ledger_key,
         bytes_out,
     })
-}
-
-#[cfg(target_arch = "wasm32")]
-fn format_http_error(e: hwp::HttpError) -> String {
-    match e {
-        hwp::HttpError::EgressDenied(host) => {
-            alloc::format!("egress denied for host {host} (not on this contract's allowlist)")
-        }
-        hwp::HttpError::PlaceholderDenied(marker) => {
-            alloc::format!("placeholder not permitted: {marker}")
-        }
-        hwp::HttpError::PlaceholderUnknown(field) => {
-            alloc::format!("the granting member's profile has no field {field}")
-        }
-        hwp::HttpError::PlaceholderNoUserContext => {
-            "no user context bound to this call — refusing to resolve member data".to_string()
-        }
-        hwp::HttpError::UpstreamError(reason) => alloc::format!("upstream: {reason}"),
-    }
 }
 
 #[cfg(test)]

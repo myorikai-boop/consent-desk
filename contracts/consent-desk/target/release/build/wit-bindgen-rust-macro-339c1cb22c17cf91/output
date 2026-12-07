@@ -1,0 +1,2 @@
+cargo:rerun-if-changed=build.rs
+cargo:rustc-env=DEBUG_OUTPUT_DIR=/tmp/consent-desk/contracts/consent-desk/target/release/build/wit-bindgen-rust-macro-339c1cb22c17cf91/out
